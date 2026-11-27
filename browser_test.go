@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -33,6 +34,19 @@ func newCapturingServer(t *testing.T) (*httptest.Server, <-chan capturedHeaders)
 		w.WriteHeader(http.StatusOK)
 	}))
 	return srv, hits
+}
+
+func TestRandomBrowserUA(t *testing.T) {
+	seen := make(map[string]bool, 64)
+	for i := 0; i < 64; i++ {
+		ua := RandomBrowserUA(nil)
+		require.NotEmpty(t, ua, "RandomBrowserUA()")
+		assert.True(t, strings.HasPrefix(ua, "Mozilla/5.0 ("), "UA %q must look like a browser", ua)
+		assert.Contains(t, ua, "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/", "UA %q", ua)
+		assert.True(t, strings.HasSuffix(ua, ".0.0.0 Safari/537.36"), "UA %q", ua)
+		seen[ua] = true
+	}
+	assert.Greater(t, len(seen), 1, "RandomBrowserUA() must vary between calls")
 }
 
 func TestNewBrowserClientInjectsHeaders(t *testing.T) {

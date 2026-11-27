@@ -38,6 +38,7 @@ type Player struct {
 	relay   Relay
 	uas     []string
 	uaIdx   int
+	seenUA  map[string]bool
 
 	vlc      *vlc.Vlc
 	status   conply.Status
@@ -59,6 +60,7 @@ func NewPlayer(verbose *v.Verbose, options map[string]any) *Player {
 		chIdx:   options["channel"].(uint64),
 		status:  conply.StatusPlay,
 		uas:     conply.BrowserUserAgents,
+		seenUA:  make(map[string]bool, len(conply.BrowserUserAgents)+freshUAAttempts),
 		ticks: map[string]<-chan time.Time{
 			"track": make(chan time.Time),
 			"token": make(chan time.Time),
@@ -71,7 +73,7 @@ func NewPlayer(verbose *v.Verbose, options map[string]any) *Player {
 		verbose:  verbose,
 	}
 	ply.uaIdx = rand.Intn(len(ply.uas))
-	ply.session = newSession(ply.uas[ply.uaIdx], ply.settings.HTTPProxy)
+	ply.setSessionUA(ply.uas[ply.uaIdx])
 
 	ply.verbose.Info(Bundle + " " + Version)
 
@@ -85,8 +87,20 @@ func (ply *Player) rotateUA() bool {
 		return false
 	}
 	ply.uaIdx = (ply.uaIdx + 1) % len(ply.uas)
-	ply.session = newSession(ply.uas[ply.uaIdx], ply.settings.HTTPProxy)
+	ply.setSessionUA(ply.uas[ply.uaIdx])
 	return true
+}
+
+func (ply *Player) setSessionUA(ua string) {
+	if ply.seenUA == nil {
+		ply.seenUA = make(map[string]bool, len(ply.uas)+freshUAAttempts)
+	}
+	ply.seenUA[ua] = true
+	ply.session = newSession(ua, ply.settings.HTTPProxy)
+}
+
+func (ply *Player) useFreshUA() {
+	ply.setSessionUA(conply.RandomBrowserUA(ply.seenUA))
 }
 
 // Initialize the player.
@@ -449,10 +463,18 @@ func (ply *Player) RetrieveTracks() error {
 	return nil
 }
 
+const freshUAAttempts = 4
+
 // RetrieveTracksWithFallback fetches a tracklist, rotating through the UA pool
 // when a UA is served a tracklist without audio content.
 func (ply *Player) RetrieveTracksWithFallback() error {
-	for attempt := 0; attempt < len(ply.uas); attempt++ {
+	poolSize := len(ply.uas)
+	if poolSize == 0 {
+		poolSize = 1
+	}
+	attempts := poolSize + freshUAAttempts
+
+	for attempt := 0; attempt < attempts; attempt++ {
 		err := ply.RetrieveTracks()
 		if err == nil {
 			return nil
@@ -462,14 +484,20 @@ func (ply *Player) RetrieveTracksWithFallback() error {
 		}
 		// Rotating (and re-minting a token) on the final attempt would only
 		// risk masking the exhausted-pool error below, so stop right away.
-		if attempt == len(ply.uas)-1 {
+		if attempt == attempts-1 {
 			break
 		}
-		if !ply.rotateUA() {
-			break
+		if attempt < poolSize-1 {
+			if !ply.rotateUA() {
+				// A single-UA pool cannot rotate; try a fresh fingerprint
+				// instead of giving up.
+				ply.useFreshUA()
+			}
+		} else {
+			ply.useFreshUA()
 		}
 		// The audio token is derived from the User-Agent, so it must be
-		// re-minted after the rotation before the next attempt.
+		// re-minted after the switch before the next attempt.
 		if err := ply.RetrieveAToken(); err != nil {
 			var cf *conply.CFChallengeError
 			if errors.As(err, &cf) {
@@ -480,5 +508,5 @@ func (ply *Player) RetrieveTracksWithFallback() error {
 			continue
 		}
 	}
-	return fmt.Errorf("no audio content returned for any of %d user-agents; the service may have changed", len(ply.uas))
+	return fmt.Errorf("no audio content returned for any of %d user-agents; the service may have changed", attempts)
 }

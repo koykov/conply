@@ -62,6 +62,7 @@ func newTestPlayer(api, station string, key, atoken string, chIdx uint64, uas []
 		chIdx:    chIdx,
 		uas:      uas,
 		uaIdx:    uaIdx,
+		seenUA:   map[string]bool{uas[uaIdx]: true},
 		settings: &Settings{},
 		session:  newSession(uas[uaIdx], ""),
 	}
@@ -314,16 +315,18 @@ func TestRetrieveTracksWithFallbackRotatesToPlayableUA(t *testing.T) {
 	require.Len(t, ply.channel.Tracks, 2, "ply.channel.Tracks")
 }
 
-// TestRetrieveTracksWithFallbackExhausted: every UA is served an empty
-// tracklist; the returned error must be the plain exhausted-pool error and
-// must NOT be reported as a Cloudflare challenge.
 func TestRetrieveTracksWithFallbackExhausted(t *testing.T) {
 	uas := []string{"UA-one", "UA-two"}
 
+	var mu sync.Mutex
 	var channelReqs int32
+	seen := make(map[string]bool)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "routines/channel") {
 			atomic.AddInt32(&channelReqs, 1)
+			mu.Lock()
+			seen[r.Header.Get("User-Agent")] = true
+			mu.Unlock()
 			_, _ = io.WriteString(w, tracklistJSON(emptyContentJSON))
 			return
 		}
@@ -338,7 +341,10 @@ func TestRetrieveTracksWithFallbackExhausted(t *testing.T) {
 	var cf *conply.CFChallengeError
 	require.False(t, errors.As(err, &cf), "error = %v (%T); want plain exhausted-pool error, got CFChallengeError", err, err)
 	assert.Contains(t, err.Error(), "user-agents", "error")
-	assert.Equal(t, int32(len(uas)), atomic.LoadInt32(&channelReqs), "channel requests (one per UA)")
+	assert.Equal(t, int32(len(uas)+freshUAAttempts), atomic.LoadInt32(&channelReqs), "channel requests (pool + fresh fingerprints)")
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Len(t, seen, len(uas)+freshUAAttempts, "every attempt must use a distinct User-Agent")
 }
 
 // TestRetrieveTracksWithFallbackCFNoRotation: a Cloudflare challenge from
